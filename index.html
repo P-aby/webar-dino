@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WebXR AR GLB (preload)</title>
+  <style>
+    html, body { margin:0; padding:0; overflow:hidden; font-family:system-ui; background:#111; }
+    #btn{
+      position:fixed; top:12px; left:12px; z-index:9999;
+      padding:12px 16px; border:0; border-radius:10px; font-size:16px;
+      touch-action: manipulation;
+    }
+    #msg{
+      position:fixed; bottom:12px; left:12px; right:12px; z-index:9998;
+      background:rgba(0,0,0,.75); color:#fff;
+      padding:12px; border-radius:12px; white-space:pre-wrap; font-size:14px;
+    }
+    canvas{ position:fixed; inset:0; z-index:1; pointer-events:none; background:transparent !important; }
+  </style>
+</head>
+<body>
+  <button id="btn">Cargando modelo...</button>
+  <div id="msg">Preparando...</div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/examples/js/loaders/GLTFLoader.js"></script>
+
+  <script>
+    const btn = document.getElementById("btn");
+    const msg = document.getElementById("msg");
+    const log = (t) => msg.textContent = t;
+
+    let renderer, scene, camera;
+    let session = null, starting = false;
+
+    let modelRoot = null;
+    let mixer = null;
+    let clock = new THREE.Clock();
+
+    // --- Init renderer/scene (una sola vez)
+    function init() {
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera();
+
+      renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.xr.enabled = true;
+
+      // Transparente para cámara AR
+      renderer.setClearColor(0x000000, 0);
+
+      document.body.appendChild(renderer.domElement);
+
+      // Luces básicas
+      scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.2));
+      const dir = new THREE.DirectionalLight(0xffffff, 1.0);
+      dir.position.set(1, 2, 1);
+      scene.add(dir);
+
+      renderer.setAnimationLoop(() => {
+        const dt = clock.getDelta();
+        if (mixer) mixer.update(dt);
+        renderer.render(scene, camera);
+      });
+
+      window.addEventListener("resize", () => {
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    }
+
+    // --- Preload del GLB (ANTES de AR)
+    function preloadModel() {
+      return new Promise((resolve, reject) => {
+        const loader = new THREE.GLTFLoader();
+
+        loader.load(
+          "assets/dino.glb",
+          (gltf) => {
+            modelRoot = gltf.scene;
+
+            // Ajustes por defecto (luego los afinamos)
+            modelRoot.scale.set(0.6, 0.6, 0.6);
+            modelRoot.position.set(0, -0.4, -1.0);
+
+            // Animación si existe
+            if (gltf.animations && gltf.animations.length > 0) {
+              mixer = new THREE.AnimationMixer(modelRoot);
+              mixer.clipAction(gltf.animations[0]).play();
+            }
+
+            resolve();
+          },
+          (p) => {
+            if (p.total) {
+              const pct = Math.round((p.loaded / p.total) * 100);
+              btn.textContent = "Cargando modelo... " + pct + "%";
+              log("Descargando GLB... " + pct + "%");
+            } else {
+              btn.textContent = "Cargando modelo...";
+              log("Descargando GLB...");
+            }
+          },
+          (err) => {
+            reject(err);
+          }
+        );
+      });
+    }
+
+    async function pickReferenceSpaceType(xrSession) {
+      for (const type of ["local-floor", "local", "viewer"]) {
+        try { await xrSession.requestReferenceSpace(type); return type; } catch(e) {}
+      }
+      return null;
+    }
+
+    async function startAR() {
+      if (starting) return;
+      if (session) return;
+
+      starting = true;
+      btn.disabled = true;
+      btn.textContent = "Iniciando AR...";
+
+      try {
+        if (!window.isSecureContext) throw new Error("Debe ser HTTPS.");
+        if (!navigator.xr) throw new Error("WebXR no disponible. Usa Android + Chrome.");
+
+        const supported = await navigator.xr.isSessionSupported("immersive-ar");
+        if (!supported) throw new Error("Tu dispositivo no soporta WebXR AR (immersive-ar).");
+
+        log("Solicitando sesión AR...");
+        session = await navigator.xr.requestSession("immersive-ar", {
+          optionalFeatures: ["local-floor", "local", "dom-overlay"],
+          domOverlay: { root: document.body }
+        });
+
+        session.addEventListener("end", () => {
+          session = null;
+          btn.disabled = false;
+          btn.textContent = "Iniciar AR";
+          log("Sesión AR finalizada.");
+        });
+
+        const refType = await pickReferenceSpaceType(session);
+        if (!refType) throw new Error("No se pudo obtener reference space compatible.");
+
+        renderer.xr.setReferenceSpaceType(refType);
+        await renderer.xr.setSession(session);
+
+        // En este punto, AR está activa. Ahora agregamos el modelo al scene.
+        if (modelRoot && !scene.children.includes(modelRoot)) {
+          scene.add(modelRoot);
+        }
+
+        btn.disabled = false;
+        btn.textContent = "Salir AR";
+        log("✅ AR activa (ref: " + refType + "). Si no ves el modelo, ajustamos scale/position.");
+
+      } catch (e) {
+        log("❌ Error AR:\n" + (e?.message || e));
+        if (session) { try { await session.end(); } catch(_) {} }
+        session = null;
+        btn.disabled = false;
+        btn.textContent = "Iniciar AR";
+      } finally {
+        starting = false;
+      }
+    }
+
+    async function stopAR() {
+      if (!session) return;
+      log("Cerrando AR...");
+      try { await session.end(); } catch(e) {}
+    }
+
+    // --- Boot
+    (async () => {
+      init();
+
+      // IMPORTANTE: Prueba rápida de ruta: abre en tu navegador:
+      // https://TU-SITIO.netlify.app/assets/dino.glb
+      // Debe descargar/abrir.
+      try {
+        log("Pre-cargando GLB antes de AR...");
+        await preloadModel();
+
+        btn.textContent = "Iniciar AR";
+        btn.disabled = false;
+        log("✅ Modelo cargado. Ahora puedes iniciar AR.");
+      } catch (e) {
+        btn.textContent = "No se pudo cargar GLB";
+        btn.disabled = true;
+        log("❌ Falló al cargar assets/dino.glb\n" + (e?.message || e) +
+            "\n\n✅ Verifica que esta URL funcione:\n/assets/dino.glb");
+        console.error(e);
+      }
+
+      btn.addEventListener("click", () => {
+        if (session) stopAR();
+        else startAR();
+      });
+    })();
+  </script>
+</body>
+</html>
